@@ -1,9 +1,10 @@
 function [D] = spm_eeg_invert_classic(D,val)
 % SPM-style ReML source inversion for single-subject, single-modality EEG/MEG.
 %
-% This is a streamlined version of spm_eeg_invert designed for comparison
-% between forward/source models. It supports standard SPM source priors as
-% well as laMEG-specific EBB variants, including EBBlayer.
+% Estimates cortical source activity using spatial and temporal mode
+% reduction, source covariance priors and restricted maximum likelihood
+% (ReML). EBBlayer allows covariance between corresponding vertices at
+% different cortical depths.
 %
 % Multiple time windows of interest (WOIs) can be inverted independently.
 % When more than one WOI is supplied, windows can be processed in parallel
@@ -72,7 +73,10 @@ function [D] = spm_eeg_invert_classic(D,val)
 %       Number of sparse priors.
 %
 %   smooth
-%       Source-prior smoothing parameter.
+%       Spatial patch smoothing parameter. EBBlayer uses the resulting
+%       patch kernel for scoring and for smoothing the local laminar
+%       covariance matrices across cortical columns. Negative values
+%       specify a width in mm.
 %
 %   sdv
 %       Standard deviation of the Gaussian temporal correlation kernel.
@@ -108,6 +112,35 @@ function [D] = spm_eeg_invert_classic(D,val)
 %       Number of highest-scoring DIFF layer-pair hypotheses retained
 %       independently at each cortical column. Default: 2.
 %
+%   EBBlayer_diff_use_r
+%       true (default): optimize the DIFF mixing ratio over negative
+%       stationary roots with 1/3 <= r <= 3, retaining only scores that
+%       exceed both single-layer endpoint scores. The bounds are eligibility
+%       constraints, not additional candidate ratios.
+%       false: score the equal-amplitude difference qA-qB (r=1).
+%
+%   EBBlayer_diff_min_relative_norm
+%       Numerical guard on ||gA-r*gB||/max(||gA||,r*||gB||), default 1e-8.
+%
+%   EBBlayer_mix
+%       true (default): use sigmoid-based mixing of the three normalized
+%       families at each cortical column. SUM and DIFF gains are computed
+%       from the unpenalized pair scores. Each sigmoid has approximately
+%       5% suppression at gain 0.05 and 95% suppression at gain 0.2.
+%       IND suppression is unchanged; the remaining weight is allocated
+%       by a two-family softmax of the unsaturated SUM/DIFF sigmoid logits,
+%       using the same sigmoid scale. Absent families receive zero weight.
+%       The covariance multipliers sum to one up to floating-point rounding.
+%       false: add all three normalized families without local weighting.
+%
+%   EBBlayer_smooth_pri
+%       true (default): average the full local laminar covariance matrices
+%       across cortical columns using the middle-layer patch kernel.
+%
+%   EBBlayer_res_pri
+%       Optional lead-field-norm regression on the diagonal of the combined
+%       covariance, applied by congruence scaling. Default: false.
+%
 %   EBBlayer_diag_vertex
 %       Optional one-based within-layer cortical-column index for which
 %       detailed EBBlayer pair-selection diagnostics are retained.
@@ -131,15 +164,22 @@ function [D] = spm_eeg_invert_classic(D,val)
 %           retained using EBBlayer_sum_pair_topk.
 %
 %       DIFF
-%           Fixed equal-magnitude opposite-sign hypothesis
+%           Opposite-sign hypothesis q-(r) = qA - r*qB. By default,
+%           negative stationary roots are evaluated for 1/3 <= r <= 3
+%           and retained only if they beat both single-layer
+%           endpoints. With EBBlayer_diff_use_r=false, only r=1 is scored.
+%           DIFF has its own independent TOP-K selection.
 %
-%               q- = qA - qB
-%
-%           with independent TOP-K selection using
-%           EBBlayer_diff_pair_topk.
-%
-%   The IND, SUM, and DIFF covariance components are subsequently combined
-%   by ReML.
+%   Each family is normalized across the cortex by the trace of its
+%   projected sensor covariance UL*Qp{i}*UL', when that trace is positive
+%   and finite. The normalized families are mixed using column-specific
+%   multipliers. By default, each local laminar covariance matrix is then
+%   averaged over neighboring cortical columns using the same nonnegative,
+%   row-normalized magnitudes of the middle-layer patch weights for every
+%   covariance entry. The original signed patches are retained for scoring.
+%   This preserves positive semidefiniteness and the column-block structure
+%   of the source covariance. The final ReML fits the overall scale of
+%   this spatially smoothed prior and the noise component.
 %
 %
 % OUTPUT / STORED INVERSE FIELDS
@@ -156,7 +196,7 @@ function [D] = spm_eeg_invert_classic(D,val)
 %       Reduced lead field.
 %
 %   inverse.qC
-%       Spatial covariance for the first WOI.
+%       Posterior marginal source variances for the first WOI.
 %
 %   inverse.qV
 %       Temporal covariance for the first WOI.
@@ -221,9 +261,9 @@ function [D] = spm_eeg_invert_classic(D,val)
 %
 % NOTES
 %
-%   For multiple WOIs, inverse.M is retained only for compatibility with
-%   standard SPM code. Downstream reconstruction of the complete sliding-
-%   window solution should use inverse.M_win_files rather than inverse.M.
+%   For multiple WOIs, inverse.M contains the first-window operator only.
+%   inverse.M_win_files contains the paths of all window-specific operators
+%   used to reconstruct the sliding-window source time series.
 %
 %   Window-specific inverse matrices are stored externally because retaining
 %   all full source x spatial-mode matrices in the main MATLAB process can
@@ -275,8 +315,6 @@ try, inverse.A;     catch, inverse.A   = [];       end
 try, SHUFFLELEADS=inverse.SHUFFLELEADS;catch, SHUFFLELEADS=0;end
 try, nlayers = inverse.nlayers; catch, nlayers = 1; end
 
-type = inverse.type;
-
 modalities = D.inv{val}.forward.modality;
 
 Nmax  = 16;
@@ -322,9 +360,9 @@ Nd    = size(L,2);
 
 fprintf(' - done\n')
 
-% Keep the signed setting: negative smooth requests millimetre-based
-% smoothing.  The magnitude used by the kernel lookup is positive, but
-% saving that magnitude changes the algorithm chosen on reinversion.
+% The sign of smooth selects the smoothing method. Negative values specify
+% a patch width in millimetres, with the absolute value used for the kernel.
+% The signed value is stored in the inverse structure.
 smooth_requested = s;
 if s>=1
     smoothtype='mesh_smooth';
@@ -385,7 +423,7 @@ switch smoothtype
          else
              error('No valid mesh face data found in the smoothing kernel file.');
          end
-         if max(int32(meshFaces)-int32(face))~=0
+         if ~isequal(double(meshFaces), double(face))
              error('Smoothing kernel used different mesh');
          end
          QG=asmth.QG;
@@ -394,6 +432,29 @@ switch smoothtype
 end
 
 clear Qi A GL
+
+% EBBlayer patches must be confined to their own cortical layer. The
+% diagonal layer blocks must account for every nonzero of the patch kernel.
+% Prepare the covariance-averaging kernel once, before the window loop.
+K_columns = [];
+if strcmp(type, 'EBBlayer')
+    validateattributes(nlayers, {'numeric'}, ...
+        {'scalar','real','finite','integer','>=',2});
+    if size(vert,1) ~= Nd || mod(Nd,nlayers) ~= 0 || ...
+            ~isequal(size(QG), [Nd Nd])
+        error('EBBlayer requires a layer-major mesh and patch kernel matching the lead field.');
+    end
+    nVc_kernel = Nd / nlayers;
+    nnz_within = 0;
+    for layer = 1:nlayers
+        idx_kernel = (layer-1)*nVc_kernel + (1:nVc_kernel);
+        nnz_within = nnz_within + nnz(QG(idx_kernel,idx_kernel));
+    end
+    if nnz_within ~= nnz(QG)
+        error('EBBlayer patch kernel contains cross-layer connections.');
+    end
+    K_columns = ebblayer_column_kernel(QG, nVc_kernel, nlayers);
+end
 fprintf(' - done\n')
 
 fprintf('Optimising and aligning spatial modes ...\n')
@@ -443,9 +504,8 @@ Ns    = length(Is);
 % window-specific M is written immediately to its own v7.3 MAT file and only
 % the relative filename is retained in the main inverse structure.
 %
-% The first-window M is still retained in inverse.M for compatibility with
-% standard SPM code.  Downstream multi-window reconstruction should use
-% inverse.M_win_files and stream one matrix at a time.
+% inverse.M stores the first-window operator. inverse.M_win_files indexes
+% the disk-backed operators for all windows.
 % =========================================================================
 
 if isempty(woi)
@@ -457,9 +517,11 @@ F  = zeros(1,n_woi);
 R2 = zeros(1,n_woi);
 VE = zeros(1,n_woi);
 
-% Remove any stale sliding-window storage fields from a previous inversion.
+% Clear window references and diagnostics from the existing inversion so
+% that the stored fields describe the windows and method fitted here.
 stale_fields = {'M_win', 'M_win_files', 'M_win_storage', ...
-                'M_win_variable', 'M_win_dir'};
+                'M_win_variable', 'M_win_dir', ...
+                'EBBlayer_diag', 'EBBlayer_diag_win'};
 for stale_idx = 1:numel(stale_fields)
     if isfield(inverse, stale_fields{stale_idx})
         inverse = rmfield(inverse, stale_fields{stale_idx});
@@ -488,9 +550,9 @@ if n_woi > 1
             mwin_dir);
 end
 
-% Only the first window needs the additional SPM outputs in the client.
-% Keeping these for every window wastes memory; the only per-window outputs
-% retained in RAM are the small scalar metrics and EBBlayer diagnostics.
+% Store the full inverse outputs for the first window, and the fit metrics
+% and EBBlayer diagnostics for every window. The other inverse operators
+% are stored on disk to limit memory use.
 J_first_temp   = cell(1,n_woi);
 M_first_temp   = cell(1,n_woi);
 Cq_first_temp  = cell(1,n_woi);
@@ -513,7 +575,7 @@ if n_woi == 1 || ~spm_get_defaults('use_parfor')
          EBBlayer_diag_temp{w_idx}] = ...
             process_woi(D, val, w_idx, woi, A, UL, QG, Ns, Ip, Np, QE, ...
                         Qe0, type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, ...
-                        vert, nlayers);
+                        vert, nlayers, K_columns);
 
         if n_woi > 1
             mwin_leaf = sprintf('M_win_%04d.mat', w_idx);
@@ -541,9 +603,8 @@ if n_woi == 1 || ~spm_get_defaults('use_parfor')
               S_local It_local Ik_local ID_local pst_local dct_local;
     end
 else
-    % Create a parallel pool if one does not exist.  Pool size is controlled
-    % externally so users can choose a worker count appropriate for available
-    % RAM (e.g. parpool(4, 'IdleTimeout', Inf)).
+    % Start a parallel pool when none is active; otherwise use the
+    % existing workers.
     if isempty(gcp('nocreate'))
         parpool;
     end
@@ -558,7 +619,7 @@ else
          EBBlayer_diag_temp{w_idx}] = ...
             process_woi(D, val, w_idx, woi, A, UL, QG, Ns, Ip, Np, QE, ...
                         Qe0, type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, ...
-                        vert, nlayers);
+                        vert, nlayers, K_columns);
 
         if n_woi > 1
             mwin_leaf = sprintf('M_win_%04d.mat', w_idx);
@@ -569,8 +630,8 @@ else
             M_win_files{w_idx} = '';
         end
 
-        % parfor requires sliced assignments for these cells.  Only index 1
-        % contains the large compatibility outputs; all other entries are empty.
+        % The first cell contains the full inverse outputs. Empty cells for
+        % subsequent windows keep the parallel output arrays bounded.
         if w_idx == 1
             J_first_temp{w_idx}   = J_local;
             M_first_temp{w_idx}   = M_local;
@@ -663,9 +724,9 @@ end
 function [F_out, R2_out, VE_out, J_out, M_out, Cq_out, U_out, V_out, Vq_out, ...
           S_out, It_out, Ik_out, ID_out, pst_out, dct_out, EBBlayer_diag_out] = ...
     process_woi(D, val, w_idx, woi, A, UL, QG, Ns, Ip, Np, QE, Qe0, ...
-                type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, vert, nlayers)
+                type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, vert, nlayers, K_columns)
 
-% This function processes a single time window of interest (woi)
+% Select the time interval for this independent inversion.
 w = woi(w_idx,:);
 
 if ~isempty(Ip)
@@ -705,8 +766,8 @@ end
 % =========================================================================
 % EBBlayer pair-selection parameters
 %
-% The current EBBlayer algorithm always uses independent TOP-K selection
-% of SUM and DIFF hypotheses at each cortical column.
+% SUM and DIFF hypotheses are ranked and selected independently within
+% each cortical column.
 %
 %   EBBlayer_sum_pair_topk
 %       Number of highest-scoring genuine interior SUM hypotheses retained
@@ -717,8 +778,7 @@ end
 %       column.
 %
 % Setting K equal to the total number of layer pairs is equivalent to keeping
-% all eligible pair hypotheses.  This provides a simple way to test TOP-K
-% sensitivity without retaining the older ALL / SINGLE / ANCHOR modes.
+% all eligible pair hypotheses.
 %
 % SUM within-pair mixing is always optimized continuously over
 %
@@ -727,14 +787,17 @@ end
 % with endpoint optima (r=0 or r=Inf) excluded because they are single-layer
 % hypotheses already represented by IND.
 %
-% DIFF remains the fixed equal-magnitude qA-qB hypothesis.
+% DIFF uses bounded stationary-root optimization or fixed r=1 scoring.
 % =========================================================================
 EBBlayer_sum_pair_topk  = 2;
 EBBlayer_diff_pair_topk = 2;
 
-% Numerically stable DIFF scoring, with legacy mode for reproducibility.
-% 'stable' forms qA-qB in reduced sensor space before quadratic products.
-% 'legacy' retains the original Gram-difference calculation.
+% Reference DIFF ratio bounds (fixed, not additional candidate ratios).
+EBBlayer_diff_r_lo = 1/3;
+EBBlayer_diff_r_hi = 3;
+
+% DIFF scoring forms qA-r*qB in reduced sensor space before quadratic
+% products, avoiding cancellation in differences of Gram-matrix entries.
 EBBlayer_diff_min_relative_norm = 1e-8;
 
 if strcmp(type, 'EBBlayer')
@@ -751,22 +814,49 @@ if strcmp(type, 'EBBlayer')
     end
 
     try
-        EBBlayer_diff_score_method = ...
-            D.inv{val}.inverse.EBBlayer_diff_score_method;
-    catch
-        EBBlayer_diff_score_method = 'stable';
-    end
-    try
         EBBlayer_diff_min_relative_norm = ...
             D.inv{val}.inverse.EBBlayer_diff_min_relative_norm;
     catch
         EBBlayer_diff_min_relative_norm = 1e-8;
     end
 
-    if ~ischar(EBBlayer_diff_score_method) || ...
-            ~any(strcmp(EBBlayer_diff_score_method, {'legacy','stable'}))
-        error('EBBlayer_diff_score_method must be legacy or stable.');
-    end
+    try, 
+        EBBlayer_diff_use_r = D.inv{val}.inverse.EBBlayer_diff_use_r;   
+    catch, 
+        EBBlayer_diff_use_r   = true;  
+    end  % false = fixed r = 1
+
+    try, 
+        EBBlayer_mix = D.inv{val}.inverse.EBBlayer_mix;
+    catch, 
+        EBBlayer_mix = true; 
+    end % mix normalized families at each column; false adds all three
+
+    try, 
+        EBBlayer_smooth_pri = D.inv{val}.inverse.EBBlayer_smooth_pri; 
+    catch, 
+        EBBlayer_smooth_pri = true; 
+    end % average the local laminar covariance matrices across cortical columns
+
+    try, 
+        EBBlayer_res_pri = D.inv{val}.inverse.EBBlayer_res_pri; 
+    catch, 
+        EBBlayer_res_pri = false;
+    end % optional regression on the combined source covariance
+    
+    try, 
+        EBBlayer_alpha_T95 = D.inv{val}.inverse.EBBlayer_alpha_T95; 
+    catch, 
+        EBBlayer_alpha_T95 = 0.05; 
+    end % relative margin below which IND is still favored over SUM
+
+    try, EBBlayer_alpha_T99 = D.inv{val}.inverse.EBBlayer_alpha_T99; 
+    catch, 
+        EBBlayer_alpha_T99 = 0.2; 
+    end 
+
+    % Both DIFF paths evaluate differences directly in sensor space.
+
     if ~isnumeric(EBBlayer_diff_min_relative_norm) || ...
             ~isscalar(EBBlayer_diff_min_relative_norm) || ...
             ~isfinite(EBBlayer_diff_min_relative_norm) || ...
@@ -794,6 +884,7 @@ end
 AY    = {};
 AYYA  = 0;
 
+% Convert the time window in milliseconds to sample indices.
 It = (w/1000 - D.timeonset)*D.fsample + 1;
 It = max(1,It(1)):min(It(end), length(D.time));
 It = fix(It);
@@ -805,10 +896,12 @@ dur = (pst(end) - pst(1))/1000;
 dct = (It - It(1))/2/dur;
 Nb  = length(It);
 
+% Gaussian temporal correlation kernel and temporal covariance.
 K   = exp(-(pst - pst(1)).^2/(2*sdv^2));
 K   = toeplitz(K);
 qV  = sparse(K*K');
 
+% Discrete cosine basis restricted to the specified frequency interval.
 T   = spm_dctmtx(Nb,Nb);
 
 j   = find((dct >= lpf) & (dct <= hpf));
@@ -828,6 +921,9 @@ catch
 end
 Ntrialtypes = length(trial);
 
+% Average the temporal scatter matrices across good trials. The leading
+% modes of the tapered, frequency-restricted scatter define the temporal
+% basis for the window.
 YY = 0;
 N  = 0;
 
@@ -872,14 +968,17 @@ VE_out = sum(E(1:Nr));
 fprintf('Using %i temporal modes, ',Nr)
 fprintf('accounting for %0.2f percent average variance\n',full(100*VE_out))
 
+% Temporal projector in sample coordinates and the corresponding
+% temporal covariance expression in the retained subspace.
 S = T*V;
 Vq = S*pinv(S'*qV*S)*S';
 
-UYYU = 0;
+% Project each trial into the spatial and temporal bases. AYYA is the
+% unnormalized sensor scatter matrix (sum of outer products), Nn counts
+% the projected observations, and UY contains condition-wise sums.
 AYYA = 0;
 Nn = 0;
 AY = {};
-Ntrials = 0;
 
 for j = 1:Ntrialtypes
     UY{j} = sparse(0);
@@ -895,10 +994,8 @@ for j = 1:Ntrialtypes
         Nn = Nn + Nr;
         
         YY = Y*Y';
-        Ntrials = Ntrials+1;
         
         UY{j} = UY{j} + Y;
-        UYYU = UYYU + YY;
         
         AY{end + 1} = Y;
         AYYA = AYYA + YY;
@@ -909,12 +1006,13 @@ AY = spm_cat(AY);
 
 ID = spm_data_id(AY);
 
+% Project the noise covariance into spatial-mode space. Q0 sets the
+% minimum noise covariance relative to the average observed power.
 AQeA = A*QE*A';
 Qe{1} = AQeA/(trace(AQeA));
 
 Q0 = Qe0*trace(AYYA)*Qe{1}./sum(Nn);
 
-allind = [];
 switch(type)
     case {'MSP','GS','ARD'}
         Qp = {};
@@ -989,40 +1087,36 @@ switch(type)
 
         disp('NB full-covariance laminar EBB algorithm !');
 
-        % AYYA is sensor data covariance after projecting to the spatial 
-        % and temporal modes
+        % Invert the projected sensor scatter matrix for EBB scoring.
         InvCov = spm_inv(AYYA);
 
-        % What counts as a value too small to care about
+        % Minimum positive quadratic form used in score calculations.
         tiny = 1e-30;
 
-        % Multilayer mesh sanity check
-        vert_per_layer = length(vert) / nlayers;
-        if abs(vert_per_layer - round(vert_per_layer)) > eps
-            error('length(vert) must be divisible by nlayers.');
+        % The layer-major mesh contains nVc corresponding cortical columns
+        % in each layer; its source count matches the lead-field columns.
+        validateattributes(nlayers, {'numeric'}, ...
+            {'scalar','real','finite','integer','>=',2});
+        if size(vert,1) ~= Ns || mod(Ns,nlayers) ~= 0
+            error('EBBlayer requires a layer-major mesh matching the lead field.');
         end
-        vert_per_layer = round(vert_per_layer);
-        V = vert_per_layer;
-        fprintf('%d layers, %d vertices per layer\n', nlayers, V);
+        nVc = Ns / nlayers;
+        fprintf('%d layers, %d vertices per layer\n', nlayers, nVc);
 
         % 1) Independent component
         % Standard smooth EBB prior.
         ind_source = sparse(Ns,1);
 
-        % Iterate through spatial modes
+        % Score each source vertex using its smoothed patch lead field.
         for bk = 1:Ns
-            % QG = spatial smoothing / patch basis on the source mesh
-            % tells EBB what spatial source pattern is associated with 
-            % putting activity at a particular mesh vertex (taking into
-            % account that it is a smoothed patch). This is why it's
-            % important that there are no edges connected vertices across
-            % layers in the multilayer mesh
-            % q = spatial patch centred on source vertex bk
+            % QG(:,bk) describes the spatial patch centered at source bk.
+            % On a mesh without cross-layer edges the patch lies within
+            % one layer. UL*q gives its reduced sensor lead field.
             q = QG(:,bk);
-            % Project whole spatial patch through leadfield
             smthlead = UL * q;
             
-            % Normalize prior weighting
+            % EBB score = ||g||^2 / (g' * InvCov * g). The norm factor
+            % makes the score invariant to scaling of the patch field.
             den = smthlead' * smthlead;
             if ~(isfinite(den) && den > tiny)
                 continue;
@@ -1033,9 +1127,9 @@ switch(type)
             end
             normpower = 1 / den;
             srcpow    = 1 / num;
-            val = srcpow / normpower;
-            if isfinite(val) && val > 0
-                ind_source(bk) = val;
+            score = srcpow / normpower;
+            if isfinite(score) && score > 0
+                ind_source(bk) = score;
             end
         end
 
@@ -1053,7 +1147,7 @@ switch(type)
         % 3) Calculate evidence for each SUM and DIFFERENCE pair
         %
         % SUM:
-        %   Optimize the original raw EBB score continuously over the
+        %   Optimize the norm-normalized EBB score continuously over the
         %   within-pair mixing weight r:
         %
         %       q+(r) = qa + r*qb,  r >= 0.
@@ -1073,55 +1167,65 @@ switch(type)
         %   contains only genuine interior SUM evidence.
         %
         % DIFF:
-        %   Retains the original fixed q- = qa - qb hypothesis.
+        %   Optimize q- = qa - r*qb using admissible negative stationary
+        %   roots of the same quotient; accept only a score exceeding both
+        %   single-layer endpoints r=0 and r=Inf. Alternatively score fixed r=1.
         %
         % Dimensions:
         %
         %   cortical column x layer-pair
-        pair_sum          = zeros(V, nPairs);
-        pair_sum_raw      = zeros(V, nPairs);
-        pair_sum_mixing    = NaN(V, nPairs);
-        pair_sum_endpoint = true(V, nPairs);
-        pair_sum_interior = false(V, nPairs);
-        pair_diff         = zeros(V, nPairs);
+        pair_sum          = zeros(nVc, nPairs);
+        pair_sum_raw      = zeros(nVc, nPairs);
+        pair_sum_mixing    = NaN(nVc, nPairs);
+        pair_sum_endpoint = true(nVc, nPairs);
+        pair_sum_interior = false(nVc, nPairs);
+        pair_diff         = zeros(nVc, nPairs);
+        % Mixing ratio for DIFF:
+        %   fixed mode (EBBlayer_diff_use_r = false): r = 1 everywhere
+        %   optimized mode: NaN until an interior optimum is accepted
+        if EBBlayer_diff_use_r
+            pair_diff_mixing = NaN(nVc, nPairs);
+        else
+            pair_diff_mixing = ones(nVc, nPairs);
+        end
+        pair_diff_interior = false(nVc, nPairs);
 
-        % Track which DIFF candidates are explicitly excluded as
-        % numerically degenerate.  The full pair mask is not retained.
+        % Count anatomical pairs for which at least one evaluated DIFF
+        % candidate fails the relative-norm guard. In fixed mode there is
+        % only one candidate per pair. In optimized mode there may be more.
+        % Retain detailed separation/rejection diagnostics only at the
+        % requested column.
         n_diff_numerically_rejected = 0;
         n_diff_columns_with_rejection = 0;
         diff_relative_separation_vertex = [];
         diff_rejected_vertex = [];
+        pair_diff_sep = NaN(nVc, nPairs);
 
         % Numerical tolerance used only to decide whether the quadratic
         % stationary equation has effectively lost its leading term.
-        sum_root_tol = 1e-12;
+        root_tol = 1e-12;
 
-        % For each cortical column, first project the 11 layer patches once.
-        % This gives local 11 x 11 numerator/denominator quadratic forms,
-        % avoiding repeated lead-field projection for every candidate r.
-        for bk = 1:V
+        % Project the patch at each layer of a cortical column. The local
+        % nlayers-by-nlayers Gram matrices provide the quadratic forms
+        % for scoring and optimizing all layer pairs at that column.
+        for bk = 1:nVc
 
-            idx_layers = bk + (0:nlayers-1)*V;
+            idx_layers = bk + (0:nlayers-1)*nVc;
             layer_leads = UL * QG(:,idx_layers);
 
-            % Calculate all DIFF scores directly from the lead-field
-            % differences.  This prevents cancellation of nearly equal
-            % Gram products in the fixed qA-qB hypothesis.
-            if strcmp(EBBlayer_diff_score_method, 'stable')
+            % For fixed DIFF, score all equal-amplitude differences in
+            % sensor space. For optimized DIFF, initialize the diagnostics
+            % for evaluation of the negative stationary roots.
+            if ~EBBlayer_diff_use_r
                 [scores_diff, rel_sep, diff_rejected] = ...
                     spm_ebblayer_diff_scores( ...
                         layer_leads, InvCov, layer_pairs, tiny, ...
                         EBBlayer_diff_min_relative_norm);
                 pair_diff(bk,:) = scores_diff;
-                n_diff_numerically_rejected = ...
-                    n_diff_numerically_rejected + nnz(diff_rejected);
-                n_diff_columns_with_rejection = ...
-                    n_diff_columns_with_rejection + any(diff_rejected);
-                if ~isempty(EBBlayer_diag_vertex) && ...
-                        bk == EBBlayer_diag_vertex
-                    diff_relative_separation_vertex = rel_sep(:);
-                    diff_rejected_vertex = diff_rejected(:);
-                end
+                pair_diff_sep(bk,:) = rel_sep;
+            else
+                rel_sep = NaN(1,nPairs);
+                diff_rejected = false(1,nPairs);
             end
 
             G_local = layer_leads' * layer_leads;
@@ -1131,170 +1235,184 @@ switch(type)
             G_local = (G_local + G_local') / 2;
             N_local = (N_local + N_local') / 2;
 
-            % For each layer pair
+            % store the layer_leads & whitened one for EBBlayer_
+            if ~isempty(EBBlayer_diag_vertex) && bk == EBBlayer_diag_vertex
+                EBBlayer_diag_out.layer_leads = layer_leads;       
+                EBBlayer_diag_out.lead_G = G_local;
+                EBBlayer_diag_out.lead_N = N_local;
+            end
+
             for p = 1:nPairs
 
                 la = layer_pairs(p,1);
                 lb = layer_pairs(p,2);
 
-                gaa = G_local(la,la);
-                gab = G_local(la,lb);
+                gaa = G_local(la,la);  
+                gab = G_local(la,lb);  
                 gbb = G_local(lb,lb);
 
-                naa = N_local(la,la);
-                nab = N_local(la,lb);
+                naa = N_local(la,la);  
+                nab = N_local(la,lb);  
                 nbb = N_local(lb,lb);
 
                 % ---------------------------------------------------------
-                % Continuous SUM optimum
-                %
-                % For c(r)=[1;r],
-                %
-                %   S(r) = (gaa + 2*r*gab + r^2*gbb) /
-                %          (4*(naa + 2*r*nab + r^2*nbb)).
-                %
-                % dS/dr = 0 reduces to
-                %
-                %   A2*r^2 + A1*r + A0 = 0
-                %
-                % with:
-                %
-                %   A2 = gbb*nab - gab*nbb
-                %   A1 = gbb*naa - gaa*nbb
-                %   A0 = gab*naa - gaa*nab
+                % Single-layer endpoints, shared by SUM and DIFF.
+                %   r = 0   -> layer a alone
+                %   r = Inf -> layer b alone
                 % ---------------------------------------------------------
-                best_sum_val      = 0;
-                best_sum_mixing    = NaN;
-                best_sum_endpoint = true;
-
-                % Endpoint A: r = 0
-                if isfinite(gaa) && isfinite(naa) && ...
-                        gaa > tiny && naa > tiny
-                    val = gaa / (4 * naa);
-
-                    if isfinite(val) && val > best_sum_val
-                        best_sum_val      = val;
-                        best_sum_mixing    = 0;
-                        best_sum_endpoint = true;
-                    end
+                ep_a = 0;
+                ep_b = 0;
+                if isfinite(gaa) && isfinite(naa) && gaa > tiny && naa > tiny
+                    ep_a = gaa / (4*naa);
                 end
+                if isfinite(gbb) && isfinite(nbb) && gbb > tiny && nbb > tiny
+                    ep_b = gbb / (4*nbb);
+                end
+                ep_best = max(ep_a, ep_b);
 
+                % ---------------------------------------------------------
+                % Stationary points of S(c) for q = qa + c*qb:
+                %
+                %   S(c) = (gaa + 2*c*gab + c^2*gbb) /
+                %          (4*(naa + 2*c*nab + c^2*nbb)).
+                %
+                % dS/dc = 0 reduces to
+                %   A2*c^2 + A1*c + A0 = 0
+                %
+                % c > 0 -> SUM with r = c
+                % c < 0 -> DIFF with r = -c
+                % ---------------------------------------------------------
                 A2 = gbb*nab - gab*nbb;
                 A1 = gbb*naa - gaa*nbb;
                 A0 = gab*naa - gaa*nab;
 
                 coeff_scale = max(abs([A2 A1 A0]));
-                positive_roots = [];
-
+                all_roots = [];
                 if isfinite(coeff_scale) && coeff_scale > 0
-                    coeff_tol = sum_root_tol * coeff_scale;
-
+                    coeff_tol = root_tol * coeff_scale;
                     if abs(A2) > coeff_tol
                         disc = A1*A1 - 4*A2*A0;
-
                         if isfinite(disc) && disc >= 0
-                            root_disc = sqrt(disc);
-                            r1 = (-A1 + root_disc) / (2*A2);
-                            r2 = (-A1 - root_disc) / (2*A2);
-
-                            if isfinite(r1) && r1 > 0
-                                positive_roots(end+1) = r1; %#ok<AGROW>
-                            end
-
-                            if isfinite(r2) && r2 > 0
-                                positive_roots(end+1) = r2; %#ok<AGROW>
-                            end
+                            rd_ = sqrt(disc);
+                            all_roots = [(-A1 + rd_)/(2*A2), (-A1 - rd_)/(2*A2)];
                         end
-
                     elseif abs(A1) > coeff_tol
-                        r1 = -A0 / A1;
-
-                        if isfinite(r1) && r1 > 0
-                            positive_roots(end+1) = r1; %#ok<AGROW>
-                        end
+                        all_roots = -A0 / A1;
                     end
                 end
+                all_roots   = all_roots(isfinite(all_roots) & all_roots ~= 0);
+                sum_roots   =  all_roots(all_roots > 0);    % r = c
+                diff_roots  = -all_roots(all_roots < 0);    % r = -c
 
-                % Positive interior stationary points.
-                for ridx = 1:numel(positive_roots)
-                    r = positive_roots(ridx);
+                % ---------------------------------------------------------
+                % SUM: endpoints + positive interior roots
+                % ---------------------------------------------------------
+                best_sum_val      = ep_a;
+                best_sum_mixing   = 0;
+                best_sum_endpoint = true;
+                if ep_a <= 0, best_sum_mixing = NaN; end
 
+                for r = sum_roots(:)'
                     den = gaa + 2*r*gab + (r^2)*gbb;
                     num = naa + 2*r*nab + (r^2)*nbb;
-
-                    if isfinite(den) && den > tiny && ...
-                            isfinite(num) && num > tiny
-                        val = den / (4 * num);
-
-                        if isfinite(val) && val > best_sum_val
-                            best_sum_val      = val;
-                            best_sum_mixing    = r;
+                    if isfinite(den) && den > tiny && isfinite(num) && num > tiny
+                        score = den / (4*num);
+                        if isfinite(score) && score > best_sum_val
+                            best_sum_val      = score;
+                            best_sum_mixing   = r;
                             best_sum_endpoint = false;
                         end
                     end
                 end
 
-                % Endpoint B: r = Inf
-                if isfinite(gbb) && isfinite(nbb) && ...
-                        gbb > tiny && nbb > tiny
-                    val = gbb / (4 * nbb);
-
-                    if isfinite(val) && val > best_sum_val
-                        best_sum_val      = val;
-                        best_sum_mixing    = Inf;
-                        best_sum_endpoint = true;
-                    end
+                if ep_b > best_sum_val
+                    best_sum_val      = ep_b;
+                    best_sum_mixing   = Inf;
+                    best_sum_endpoint = true;
                 end
 
                 pair_sum_raw(bk,p)      = best_sum_val;
-                pair_sum_mixing(bk,p)    = best_sum_mixing;
+                pair_sum_mixing(bk,p)   = best_sum_mixing;
                 pair_sum_endpoint(bk,p) = best_sum_endpoint;
 
-                % Only genuine two-layer interior optima enter SUM.
-                if ~best_sum_endpoint && ...
-                        isfinite(best_sum_mixing) && ...
-                        best_sum_mixing > 0 && ...
-                        isfinite(best_sum_val) && ...
-                        best_sum_val > 0
-
+                if ~best_sum_endpoint && isfinite(best_sum_mixing) && ...
+                        best_sum_mixing > 0 && isfinite(best_sum_val) && best_sum_val > 0
                     pair_sum(bk,p)          = best_sum_val;
                     pair_sum_interior(bk,p) = true;
                 end
 
                 % ---------------------------------------------------------
-                % DIFFERENCE hypothesis
-                %
-                % q- = qa - qb
-                %
-                % Legacy Gram-score path retained for reproducibility
-                % with previously published or compiled DANC versions.
-                % 'stable' already assigned all pair scores above.
+                % DIFF (optimized): negative interior roots, 1/3 <= r <= 3.
+                % Accepted only if they beat both single-layer endpoints.
+                % Scored in sensor space to avoid Gram cancellation.
                 % ---------------------------------------------------------
-                if strcmp(EBBlayer_diff_score_method, 'legacy')
-                    den = gaa + gbb - 2*gab;
-                    num = naa + nbb - 2*nab;
+                if EBBlayer_diff_use_r
+                    lead_a = layer_leads(:, la);
+                    lead_b = layer_leads(:, lb);
+                    norm_a = norm(lead_a);
+                    norm_b = norm(lead_b);
 
-                    if isfinite(den) && den > tiny && ...
-                            isfinite(num) && num > tiny
-                        val = den / (4 * num);
+                    best_diff_val = ep_best;     % must strictly beat endpoints
+                    best_diff_r   = NaN;
+                    best_sep      = NaN;
 
-                        if isfinite(val) && val > 0
-                            pair_diff(bk,p) = val;
+                    for r = diff_roots(:)'
+                        if r < EBBlayer_diff_r_lo || r > EBBlayer_diff_r_hi
+                            continue;
+                        end
+                        l   = lead_a - r*lead_b;
+                        den = l' * l;
+                        num = l' * InvCov * l;
+                        if ~(isfinite(den) && den > tiny && isfinite(num) && num > tiny)
+                            continue;
+                        end
+                        ref = max(norm_a, r*norm_b);
+                        if ~(ref > 0), continue; end
+                        sep = sqrt(den) / ref;
+                        if sep < EBBlayer_diff_min_relative_norm
+                            diff_rejected(p) = true;
+                            continue;
+                        end
+                        score = den / (4*num);
+                        if isfinite(score) && score > best_diff_val
+                            best_diff_val = score;
+                            best_diff_r   = r;
+                            best_sep      = sep;
                         end
                     end
+
+                    if isfinite(best_diff_r)
+                        pair_diff(bk,p)          = best_diff_val;
+                        pair_diff_mixing(bk,p)   = best_diff_r;
+                        pair_diff_interior(bk,p) = true;
+                        pair_diff_sep(bk,p)      = best_sep;
+                        rel_sep(p)               = best_sep;
+                    else
+                        pair_diff(bk,p)          = 0;
+                        pair_diff_mixing(bk,p)   = NaN;   % mirror pair_sum_mixing
+                        pair_diff_sep(bk,p)      = NaN;
+                    end
                 end
+
             end
+
+            n_diff_numerically_rejected = ...
+                n_diff_numerically_rejected + nnz(diff_rejected);
+            n_diff_columns_with_rejection = ...
+                n_diff_columns_with_rejection + any(diff_rejected);
+            if ~isempty(EBBlayer_diag_vertex) && bk == EBBlayer_diag_vertex
+                diff_relative_separation_vertex = rel_sep(:);
+                diff_rejected_vertex = diff_rejected(:);
+            end
+
         end
 
-        if strcmp(EBBlayer_diff_score_method, 'stable')
-            fprintf(['EBBlayer DIFF stable scoring: min relative norm=%.3g; ' ...
-                     'rejected %d candidates across %d columns\n'], ...
-                EBBlayer_diff_min_relative_norm, ...
-                n_diff_numerically_rejected, ...
-                n_diff_columns_with_rejection);
-        else
-            fprintf('EBBlayer DIFF legacy Gram scoring (regression mode)\n');
-        end
+        fprintf(['EBBlayer DIFF stable scoring: min relative norm=%.3g; ' ...
+                 '%d pairs failed the norm guard for at least one candidate ' ...
+                 'across %d columns\n'], ...
+            EBBlayer_diff_min_relative_norm, ...
+            n_diff_numerically_rejected, ...
+            n_diff_columns_with_rejection);
 
         fprintf( ...
             ['EBBlayer SUM optimisation: continuous interior; ' ...
@@ -1324,8 +1442,8 @@ switch(type)
             );
         end
 
-        keep_sum = false(V, nPairs);
-        for bk = 1:V
+        keep_sum = false(nVc, nPairs);
+        for bk = 1:nVc
             scores = pair_sum(bk, :);
             scores(~isfinite(scores)) = 0;
 
@@ -1340,8 +1458,8 @@ switch(type)
             keep_sum(bk, chosen) = true;
         end
 
-        % Defensive enforcement: only genuine interior SUM hypotheses can enter
-        % the covariance, even if the scoring code is changed later.
+        % Restrict SUM covariance contributions to positive-scoring
+        % interior optima.
         keep_sum = keep_sum & pair_sum_interior & (pair_sum > 0);
 
         n_sum_pairs_kept = sum(any(keep_sum, 1));
@@ -1367,8 +1485,8 @@ switch(type)
             );
         end
 
-        keep_diff = false(V, nPairs);
-        for bk = 1:V
+        keep_diff = false(nVc, nPairs);
+        for bk = 1:nVc
             scores = pair_diff(bk, :);
             scores(~isfinite(scores)) = 0;
 
@@ -1383,6 +1501,22 @@ switch(type)
             keep_diff(bk, chosen) = true;
         end
 
+        % Optimized DIFF contributions require positive-scoring stationary
+        % optima that exceed both single-layer endpoint scores.
+        if EBBlayer_diff_use_r
+            keep_diff = keep_diff & pair_diff_interior & (pair_diff > 0);
+        end
+
+        % Count retained pairs involving each layer, averaged over columns.
+        part_sum  = zeros(1, nlayers);
+        part_diff = zeros(1, nlayers);
+        for p = 1:nPairs
+            part_sum(layer_pairs(p,:))  = part_sum(layer_pairs(p,:))  + nnz(keep_sum(:,p));
+            part_diff(layer_pairs(p,:)) = part_diff(layer_pairs(p,:)) + nnz(keep_diff(:,p));
+        end
+        EBBlayer_diag_out.layer_participation_sum  = part_sum  / nVc;
+        EBBlayer_diag_out.layer_participation_diff = part_diff / nVc;
+
         n_diff_pairs_kept = sum(any(keep_diff, 1));
         n_diff_pair_entries_kept = nnz(keep_diff);
 
@@ -1395,15 +1529,112 @@ switch(type)
         );
 
         % =========================================================================
+        % Column-specific mixing of the covariance families
+        %
+        % Compare the best retained pair scores with the best IND score at
+        % each column, before family normalization. Multiplication by four
+        % removes the pair-score scaling for the comparison alone.
+        %
+        % No separation penalty is applied to either family score or gain.
+        % Logistic functions convert the unpenalized SUM and DIFF gains into
+        % suppression factors. IND retains (1-alpha_s)*(1-alpha_d), exactly
+        % as in the reference. The remaining weight is shared by a softmax
+        % of the unsaturated SUM/DIFF logits so that family competition
+        % persists even when both individual sigmoids saturate.
+        % =========================================================================
+        c_ind = ones(nVc,1);
+        c_s   = ones(nVc,1);
+        c_d   = ones(nVc,1);
+        % Scalar weights avoid constructing unnecessary identity matrices.
+        w_ind  = 1;
+        w_sum  = 1;
+        w_diff = 1;
+
+        if EBBlayer_mix
+
+            ind_best  = max(reshape(full(ind_source), nVc, nlayers), [], 2);
+            sum_best  = 4 * max(pair_sum  .* double(keep_sum),  [], 2);
+            diff_best = 4 * max(pair_diff .* double(keep_diff), [], 2);
+
+            gain_s = sum_best  ./ max(ind_best, tiny) - 1;
+            gain_d = diff_best ./ max(ind_best, tiny) - 1;
+
+            % Preserve the reference sigmoid-based IND suppression.
+            T95 = EBBlayer_alpha_T95; 
+            T99 = EBBlayer_alpha_T99;
+            mid = (T95 + T99) / 2;
+            sc  = (T99 - T95) / 5.89;
+
+            alpha_s = 1 ./ (1 + exp(-(gain_s - mid) / sc));
+            alpha_d = 1 ./ (1 + exp(-(gain_d - mid) / sc));
+            c_ind = (1 - alpha_s) .* (1 - alpha_d);
+
+            % Allocate the correlated weight by direct SUM-versus-DIFF
+            % competition, reusing the reference sigmoid scale sc. A softmax
+            % of (gain_s-mid)/sc and (gain_d-mid)/sc reduces to a logistic
+            % of their difference; the common midpoint cancels.
+            % Compute the difference from the original scores to avoid
+            % subtracting two separately rounded gains.
+            has_s = sum_best > 0;
+            has_d = diff_best > 0;
+            both = has_s & has_d;
+            share_s = double(has_s & ~has_d);
+            share_d = double(has_d & ~has_s);
+            delta = ((sum_best(both) - diff_best(both)) ./ ...
+                max(ind_best(both), tiny)) ./ sc;
+
+            % Stable two-way softmax: exponentiate only nonpositive numbers.
+            z = exp(-abs(delta));
+            high = 1 ./ (1 + z);
+            low = z ./ (1 + z);
+            s_wins = delta >= 0;
+            p_s = low;
+            p_d = high;
+            p_s(s_wins) = high(s_wins);
+            p_d(s_wins) = low(s_wins);
+            share_s(both) = p_s;
+            share_d(both) = p_d;
+
+            % If neither family contains an eligible pair, use IND alone.
+            c_ind(~(has_s | has_d)) = 1;
+            rest = 1 - c_ind;
+            c_s = rest .* share_s;
+            c_d = rest .* share_d;
+
+            w_ind = spdiags(repmat(c_ind, nlayers, 1), 0, Ns, Ns);
+            w_sum = spdiags(repmat(c_s, nlayers, 1), 0, Ns, Ns);
+            w_diff = spdiags(repmat(c_d, nlayers, 1), 0, Ns, Ns);
+
+            fprintf(['EBBlayer family mixing: sigmoid IND; competitive SUM/DIFF; ' ...
+                'T95=%.3g, T99=%.3g, scale=%.6g\n'], T95, T99, sc);
+
+            %EBBlayer_diag_out.mix_gain_sum = gain_s;
+            %EBBlayer_diag_out.mix_gain_diff = gain_d;
+            %EBBlayer_diag_out.mix_has_sum = gain_s > 0;
+            %EBBlayer_diag_out.mix_has_diff = gain_d > 0;
+            EBBlayer_diag_out.mix_T = [T95 T99];
+            EBBlayer_diag_out.mix_rule = 'sigmoid_ind_pair_logit_softmax';
+            EBBlayer_diag_out.mix_competition_scale = sc;
+            % Conditional SUM/DIFF shares before multiplying by 1-c_ind.
+            %EBBlayer_diag_out.mix_pair_share = [share_s share_d];
+        end
+
+        EBBlayer_diag_out.mix_enabled = EBBlayer_mix;
+        % Record the actual multipliers for either mixing rule.
+        % EBBlayer_diag_out.mix_coef = [c_ind c_s c_d];
+        fprintf('EBBlayer mean multipliers: IND %.3f, SUM %.3f, DIFF %.3f\n', ...
+            mean(c_ind), mean(c_s), mean(c_d));
+
+        % =========================================================================
         % Save pairwise evidence at one diagnostic cortical column
         % =========================================================================
         if ~isempty(EBBlayer_diag_vertex)
-            if EBBlayer_diag_vertex < 1 || EBBlayer_diag_vertex > V
+            if EBBlayer_diag_vertex < 1 || EBBlayer_diag_vertex > nVc
                 error( ...
                     ['EBBlayer_diag_vertex=%d is outside valid range ' ...
                      '1..%d.'], ...
                     EBBlayer_diag_vertex, ...
-                    V ...
+                    nVc ...
                 );
             end
             pair_sum_diag = pair_sum(EBBlayer_diag_vertex, :)';
@@ -1427,7 +1658,7 @@ switch(type)
                     1 + sum(pair_sum_diag > pair_sum_diag(pp));
             end
 
-            % DIFF ranks are useful for checking SUM/DIFF union coverage.
+            % Rank the positive DIFF scores at the diagnostic column.
             pair_diff_rank_diag = NaN(nPairs,1);
             eligible_diff = find(isfinite(pair_diff_diag) & pair_diff_diag > 0);
             for pp = eligible_diff(:)'
@@ -1452,8 +1683,20 @@ switch(type)
                 diff_relative_separation_vertex;
             EBBlayer_diag_out.pair_diff_numerically_rejected_vertex = ...
                 diff_rejected_vertex;
+            EBBlayer_diag_out.pair_diff_sep_vertex = pair_diff_sep(EBBlayer_diag_vertex,:)';
+            EBBlayer_diag_out.n_diff_interior         = nnz(pair_diff_interior);
+            EBBlayer_diag_out.diff_interior_columns   = mean(any(pair_diff_interior, 2));
+            EBBlayer_diag_out.n_pairs_both_genuine    = nnz(pair_diff_interior & pair_sum_interior);
             EBBlayer_diag_out.diag_vertex = EBBlayer_diag_vertex;
-            
+
+            EBBlayer_diag_out.vx_c_ind = c_ind(EBBlayer_diag_vertex);
+            EBBlayer_diag_out.vx_c_sum = c_s(EBBlayer_diag_vertex);
+            EBBlayer_diag_out.vx_c_d = c_d(EBBlayer_diag_vertex);
+            if EBBlayer_mix
+                EBBlayer_diag_out.vx_gain_sum = gain_s(EBBlayer_diag_vertex);
+                EBBlayer_diag_out.vx_gain_diff = gain_d(EBBlayer_diag_vertex);
+            end
+
             mx_diff_used = max(pair_diff_used_diag);
             if isfinite(mx_diff_used) && mx_diff_used > 0
                 EBBlayer_diag_out.pair_diff_used_vertex_norm = ...
@@ -1510,26 +1753,25 @@ switch(type)
         %
         %       c(r) = sqrt(2/(1+r^2)) * [1; r]
         %
-        % so every mixing weight has the same basis-vector norm, and r=1 reduces
-        % exactly to the original v * [1;1] * [1 1] block.
+        % The squared norm is 2 for every ratio, so each rank-1 block
+        % contributes total source variance 2*v.
         %
         % DIFFERENCE:
-        %       [ +v  -v ]
-        %       [ -v  +v ]
-        % = v * [1;-1] * [1 -1]
+        %       v * c_-(r)c_-(r)', c_-(r) = sqrt(2/(1+r^2)) * [1; -r].
+        % The off-diagonal entries are negative; the trace is 2*v.
         %
         % Maximum possible number of non-zero elements:
         % each cortical column has an nlayers x nlayers block in the matrix
-        nz_est = V * nlayers * nlayers;
+        nz_est = nVc * nlayers * nlayers;
 
         % Initialize sparse matrices
         Qsum  = spalloc(Ns, Ns, nz_est);
         Qdiff = spalloc(Ns, Ns, nz_est);
 
         % Construct diagonal terms separately.
-        % V x nlayers
-        diag_sum  = zeros(V, nlayers);
-        diag_diff = zeros(V, nlayers);
+        % nVc x nlayers
+        diag_sum  = zeros(nVc, nlayers);
+        diag_diff = zeros(nVc, nlayers);
 
         % =========================================================================
         % Construct SUM / DIFF covariance matrices from pair scores
@@ -1556,8 +1798,8 @@ switch(type)
             % ---------------------------------------------------------------------
             % Indices in the full multilayer covariance matrices
             % ---------------------------------------------------------------------
-            ia = (la-1)*V + (1:V);
-            ib = (lb-1)*V + (1:V);
+            ia = (la-1)*nVc + (1:nVc);
+            ib = (lb-1)*nVc + (1:nVc);
 
             % ---------------------------------------------------------------------
             % SUM weights
@@ -1587,17 +1829,12 @@ switch(type)
             %
             %   c(r) = sqrt(2/(1+r^2)) * [1; r]
             %
-            % This keeps pair-basis scale constant across mixing weights and preserves
-            % the original SUM block exactly at r=1.
+            % The rank-1 block has trace 2*v, independent of r.
             % =====================================================================
             if any(keep_sum(:, p))
-                % IMPORTANT:
-                % pair_sum_mixing contains 0 / Inf for endpoint optima that have
-                % been excluded from SUM.  Do not evaluate the mixing-weight formulas
-                % over those rows and then multiply by zero: expressions such
-                % as 0 * Inf produce NaN and contaminate Qsum.
-                %
-                % Work only on genuinely retained interior rows.
+                % Evaluate the covariance coefficients only for retained
+                % interior optima. Excluded endpoints may have infinite
+                % ratios, for which products such as 0*Inf are undefined.
                 kept_idx = find(keep_sum(:, p));
                 rs = pair_sum_mixing(kept_idx, p);
                 vk = vs(kept_idx);
@@ -1608,15 +1845,15 @@ switch(type)
 
                 scale2_kept = 2 ./ (1 + rs.^2);
 
-                sum_aa  = zeros(V,1);
-                sum_bb  = zeros(V,1);
-                sum_off = zeros(V,1);
+                sum_aa  = zeros(nVc,1);
+                sum_bb  = zeros(nVc,1);
+                sum_off = zeros(nVc,1);
 
                 sum_aa(kept_idx) = vk .* scale2_kept;
                 sum_bb(kept_idx) = vk .* scale2_kept .* (rs.^2);
                 sum_off(kept_idx) = vk .* scale2_kept .* rs;
 
-                Ws_off = spdiags(sum_off, 0, V, V);
+                Ws_off = spdiags(sum_off, 0, nVc, nVc);
 
                 % Off-diagonal blocks
                 Qsum(ia, ib) = Ws_off;
@@ -1629,84 +1866,106 @@ switch(type)
 
             % =====================================================================
             % DIFFERENCE covariance
+            % q- = qa - rqb with 1/3 <= r <= 3 from the accepted stationary
+            % root, or r=1 for fixed DIFF.
+            % normalized so ||c||^2 = 2, trace 2v, off-diagonal sign negative.
             % =====================================================================
             if any(keep_diff(:, p))
-                Wd = spdiags(vd, 0, V, V);
-
-                % Negative off-diagonal covariance
-                Qdiff(ia, ib) = -Wd;
-                Qdiff(ib, ia) = -Wd;
-
-                % Positive diagonal contributions
-                diag_diff(:, la) = diag_diff(:, la) + vd;
-                diag_diff(:, lb) = diag_diff(:, lb) + vd;
+                kd  = find(keep_diff(:, p));
+                rdv = pair_diff_mixing(kd, p);
+                if any(~isfinite(rdv)) || any(rdv <= 0)
+                    error('Retained DIFF pair has invalid mixing weight.');
+                end
+                vk  = vd(kd);
+                sc2 = 2 ./ (1 + rdv.^2);                      % ||c||^2 = 2 for every r
+            
+                d_aa  = zeros(nVc,1);  d_bb = zeros(nVc,1);  d_off = zeros(nVc,1);
+                d_aa(kd)  = vk .* sc2;
+                d_bb(kd)  = vk .* sc2 .* (rdv.^2);
+                d_off(kd) = vk .* sc2 .* rdv;
+            
+                Qdiff(ia, ib) = -spdiags(d_off, 0, nVc, nVc);
+                Qdiff(ib, ia) = -spdiags(d_off, 0, nVc, nVc);
+                diag_diff(:, la) = diag_diff(:, la) + d_aa;
+                diag_diff(:, lb) = diag_diff(:, lb) + d_bb;
             end
+
         end
 
-        % Add diagonal blocks.
-        % DIFF retains the original [v -v; -v v] pair block.
-        % SUM diagonal terms were accumulated above using the selected
-        % mixing-weight-specific, norm-matched rank-1 block.
+        % Insert the accumulated diagonal variances into the layer blocks.
+        % Each variance is the sum of the retained pair contributions.
         for l = 1:nlayers
-            idx = (l-1)*V + (1:V);
-            Qsum(idx,idx) = spdiags(diag_sum(:,l), 0, V, V);
-            Qdiff(idx,idx) = spdiags(diag_diff(:,l), 0, V, V);
+            idx = (l-1)*nVc + (1:nVc);
+            Qsum(idx,idx) = spdiags(diag_sum(:,l), 0, nVc, nVc);
+            Qdiff(idx,idx) = spdiags(diag_diff(:,l), 0, nVc, nVc);
         end
 
         % Force matrices to be symmetric
         Qsum  = (Qsum  + Qsum')  / 2;
         Qdiff = (Qdiff + Qdiff') / 2;
 
-        % 5) Clean and normalise the three prior components
-        % Normalize independent source family
+        % 5) Construct and independently normalize the three families.
         ind_source(~isfinite(ind_source)) = 0;
-        mx = full(max(ind_source));
-        if mx > 0 && isfinite(mx)
-            ind_source = ind_source / mx;
+        Qp = {spdiags(ind_source,0,Ns,Ns), Qsum, Qdiff};
+
+        % The sensor covariance of each family is UL*Qp{i}*UL'. Qp{i}
+        % couples layers within columns but not different columns, so the
+        % projected covariance is a sum over independent column blocks.
+        % Process complete columns in batches to limit intermediate memory.
+        LQpL = {zeros(size(UL,1)), zeros(size(UL,1)), zeros(size(UL,1))};
+        for first_col = 1:512:nVc
+            cols = first_col:min(first_col+511,nVc);
+            idx = reshape(cols(:) + (0:nlayers-1)*nVc, 1, []);
+            family_leads = UL(:,idx);
+            % Spatial covariance model H*Q*H': H=QG maps patch
+            % coefficients to physical currents, so the projected
+            % covariance uses the spatially extended lead fields.
+            % family_leads = UL * QG(:,idx);
+            for i = 1:3
+                LQpL{i} = LQpL{i} + ...
+                    (family_leads * Qp{i}(idx,idx)) * family_leads';
+            end
         end
+        clear family_leads
 
-        % Normalise covariance families by maximum diagonal variance
-        d = full(diag(Qsum));
-        d(~isfinite(d)) = 0;
-        mx = max(d);
-        if mx > 0 && isfinite(mx)
-            Qsum = Qsum / mx;
-        end
-
-        d = full(diag(Qdiff));
-        d(~isfinite(d)) = 0;
-        mx = max(d);
-        if mx > 0 && isfinite(mx)
-            Qdiff = Qdiff / mx;
-        end
-
-        % 6) Supply three source covariance components to ReML
-        % source prior covariance for each family
-        Qp   = {};
-        Qp{1} = spdiags(ind_source,0,Ns,Ns);
-        Qp{2} = Qsum;
-        Qp{3} = Qdiff;
-
-        % source prior covariance Qp, for each family, projected through 
-        % the lead field into sensor/spatial-mode space and normalized
-        LQpL = cell(1,3);
+        % Normalize each family by its total predicted sensor variance
+        % before local mixing. The projected trace includes constructive
+        % and destructive summation of the fields from all retained pairs.
+        component_trace_raw = zeros(3,1);
+        component_trace = zeros(3,1);
         for i = 1:3
-            LQpL{i} = UL * Qp{i} * UL';
             tr = full(trace(LQpL{i}));
+            component_trace_raw(i) = tr;
+            % tr = full(trace(AYYA)); % common sensor-scatter normalization
             if isfinite(tr) && tr > 0
                 Qp{i}   = Qp{i}   / tr;
                 LQpL{i} = LQpL{i} / tr;
             end
+            component_trace(i) = full(trace(LQpL{i}));
         end
 
+        EBBlayer_diag_out.labels = {'IND'; 'SUM'; 'DIFF'};
+        EBBlayer_diag_out.component_trace_raw = component_trace_raw;
+        EBBlayer_diag_out.component_trace = component_trace;
+        % Normalized sensor covariance shapes before mixing and smoothing.
+        EBBlayer_diag_out.LQpL = cellfun(@full, LQpL, 'UniformOutput', false);
+
         % =========================================================================
-        % Save the final trace-normalized local covariance blocks
+        % Local normalized covariance blocks and weights before smoothing
         % =========================================================================
         if strcmp(type, 'EBBlayer') && ~isempty(EBBlayer_diag_vertex)
-            diag_idx = EBBlayer_diag_vertex + (0:nlayers-1) * V;
+            diag_idx = EBBlayer_diag_vertex + (0:nlayers-1) * nVc;
             EBBlayer_diag_out.Qind_local = full(Qp{1}(diag_idx,diag_idx));
             EBBlayer_diag_out.Qsum_local = full(Qp{2}(diag_idx,diag_idx));
             EBBlayer_diag_out.Qdiff_local = full(Qp{3}(diag_idx,diag_idx));
+            % Local weighted contributions before optional regression
+            % and spatial averaging of the combined covariance.
+            EBBlayer_diag_out.Qind_weighted_local = ...
+                c_ind(EBBlayer_diag_vertex) * EBBlayer_diag_out.Qind_local;
+            EBBlayer_diag_out.Qsum_weighted_local = ...
+                c_s(EBBlayer_diag_vertex) * EBBlayer_diag_out.Qsum_local;
+            EBBlayer_diag_out.Qdiff_weighted_local = ...
+                c_d(EBBlayer_diag_vertex) * EBBlayer_diag_out.Qdiff_local;
         end
         
         % Diagnostics
@@ -1721,16 +1980,19 @@ switch(type)
             % Algorithm provenance and tunable TOP-K parameters.
             EBBlayer_diag_out.sum_pair_topk = EBBlayer_sum_pair_topk;
             EBBlayer_diag_out.diff_pair_topk = EBBlayer_diff_pair_topk;
-            EBBlayer_diag_out.diff_score_method = EBBlayer_diff_score_method;
+            EBBlayer_diag_out.diff_score_method = 'stable';
             EBBlayer_diag_out.diff_min_relative_norm = ...
                 EBBlayer_diff_min_relative_norm;
+            % Counts of pairs with at least one rejected relative-norm
+            % candidate and columns containing such pairs.
             EBBlayer_diag_out.n_diff_numerically_rejected = ...
                 n_diff_numerically_rejected;
             EBBlayer_diag_out.n_diff_columns_with_rejection = ...
                 n_diff_columns_with_rejection;
             EBBlayer_diag_out.sum_pair_optimization = 'continuous_interior';
             EBBlayer_diag_out.sum_endpoint_exclusion = true;
-            EBBlayer_diag_out.sum_root_tolerance = sum_root_tol;
+
+            EBBlayer_diag_out.root_tolerance = root_tol;
 
             EBBlayer_diag_out.n_sum_endpoint_entries = nnz(pair_sum_endpoint);
             EBBlayer_diag_out.n_sum_interior_entries = nnz(pair_sum_interior);
@@ -1743,6 +2005,17 @@ switch(type)
             EBBlayer_diag_out.n_diff_pair_entries_kept = n_diff_pair_entries_kept;
             EBBlayer_diag_out.n_vertices_with_full_diff_topk = ...
                 sum(sum(keep_diff, 2) == EBBlayer_diff_pair_topk);
+
+            EBBlayer_diag_out.diff_use_r          = EBBlayer_diff_use_r;
+            EBBlayer_diag_out.diff_r_bounds       = [EBBlayer_diff_r_lo EBBlayer_diff_r_hi];
+            EBBlayer_diag_out.diff_separation_penalty = false;
+            EBBlayer_diag_out.smooth_pri          = EBBlayer_smooth_pri;
+            EBBlayer_diag_out.diff_frac_r_moved   = mean(abs(pair_diff_mixing(keep_diff) - 1) > 1e-6);   % kept DIFF entries where r != 1
+            EBBlayer_diag_out.diff_r_median       = median(pair_diff_mixing(keep_diff));
+            if ~isempty(EBBlayer_diag_vertex)
+                EBBlayer_diag_out.pair_diff_mixing_vertex = pair_diff_mixing(EBBlayer_diag_vertex,:)';
+            end
+
         end
 
         % Summary
@@ -1750,22 +2023,11 @@ switch(type)
         % UL      = source to sensor/spatial-mode mapping
         % LQpL    = predicted sensor covariance from that hypothesis
         % AYYA    = observed sensor covariance
-        % ReML    = finds the mixture of LQpL components that best explains AYYA
+        % ReML    = fits one overall EBBlayer source scale and noise scale
         
     case {'EBBgs'}
-        allsource = zeros(Ntrials,Ns);
-        for ii = 1:Ntrials
-            InvCov = spm_inv(YYep{ii});
-            Sourcepower = zeros(Ns,1);
-            for bk = 1:Ns
-                normpower = 1/(UL(:,bk)'*UL(:,bk));
-                Sourcepower(bk) = 1/(UL(:,bk)'*InvCov*UL(:,bk));
-                allsource(ii,bk) = Sourcepower(bk)./normpower;
-            end
-            
-            Qp{ii}.q = allsource(ii,:);
-        end
-        
+        error('EBBgs is not implemented in this classic inversion (legacy YYep path removed).');
+
     case {'LOR','COH'}
         Qp{1} = speye(Ns,Ns);
         LQpL{1} = UL*UL';
@@ -1785,7 +2047,7 @@ LQP = {};
 LQPL = {};
 
 switch(type)
-    case {'MSP','GS','EBBgs'}
+    case {'MSP','GS'}
         Np = length(Qp);
         Q = zeros(Ns,Np);
         for i = 1:Np
@@ -1823,81 +2085,129 @@ switch(type)
 end
 
 switch(type)
-    case {'IID','MMN','LOR','COH','EBB','EBBcorr','EBBlayer'}
+    case {'IID','MMN','LOR','COH','EBB','EBBcorr'}
+        % ReML estimates the covariance-component hyperparameters. Their
+        % weighted sum defines the source prior for the final fit.
         [Cy,h,Ph,F_out] = spm_reml_sc( ...
             AYYA, [], [Qe LQpL], Nn, -4, 16, Q0);
-
         Ne = length(Qe);
         Np = length(Qp);
-
         hp = h(Ne + (1:Np));
-
-        % -------------------------------------------------------------------------
-        % Save EBBlayer source-family diagnostics BEFORE the second ReML stage
-        % -------------------------------------------------------------------------
-        if strcmp(type, 'EBBlayer')
-            % Full copy for diagnostics only
-            source_hp = full(hp);
-            source_hp = source_hp(:);
-            EBBlayer_diag_out.labels = {
-                'IND'
-                'SUM'
-                'DIFF'
-            };
-            EBBlayer_diag_out.hp_source = source_hp;
-            EBBlayer_diag_out.source_reml_F = full(F_out);
-
-            % -------------------------------------------------------------
-            % Save normalized sensor-space covariance components.
-            % These tell us whether the COMPONENT SHAPES themselves
-            % change as rho changes, independently of their ReML weights.
-            % -------------------------------------------------------------
-            EBBlayer_diag_out.LQpL = cell(1,3);
-            component_trace = zeros(3,1);
-            for i = 1:3
-                EBBlayer_diag_out.LQpL{i} = full(LQpL{i});
-                component_trace(i) = full(trace(LQpL{i}));
-            end
-            EBBlayer_diag_out.component_trace = component_trace;
-
-            % Because trace-normalized, this should essentially equal source_hp.
-            EBBlayer_diag_out.effective_weight = source_hp .* component_trace;
-
-            fprintf('hp: ind=%.3g, sum=%.3g, diff=%.3g\n', source_hp(1), source_hp(2), source_hp(3));
-            fprintf('trace: ind=%.3g, sum=%.3g, diff=%.3g\n', component_trace(1), component_trace(2), component_trace(3));
-        end
-
-        % =========================================================================
-        % Construct the EBBlayer source prior from the ReML-estimated family
-        % weights:
-        %
-        %     qp = h_IND  * Q_IND
-        %        + h_SUM  * Q_SUM
-        %        + h_DIFF * Q_DIFF
-        %
-        % Qp{1}, Qp{2}, and Qp{3} have already been independently normalized
-        % so that trace(UL * Qp{i} * UL') = 1.
-        % =========================================================================
-        qp = sparse(0);
+        qp = sparse(Ns, Ns);
         for i = 1:Np
             qp = qp + hp(i) * Qp{i};
         end
-
-        % =========================================================================
-        % Convert the chosen full source covariance into the representation used by
-        % the final ReML stage.
-        %
-        % IMPORTANT:
-        %
-        % LQP retains the FULL covariance:
-        %
-        %     UL * qp
-        %
-        % whereas QP contains only diag(qp) because it is used downstream for the
-        % posterior marginal variance Cq.
-        % =========================================================================
         QP{end + 1} = diag(qp);
         LQP{end + 1} = UL * qp;
+        LQPL{end + 1} = LQP{end} * UL';
+
+    case {'EBBlayer'}
+        % Combine the independently sensor-normalized covariances with
+        % their column-specific multipliers. The final ReML fits one
+        % overall source scale and one noise scale.
+        qp = w_ind * Qp{1} + w_sum * Qp{2} + w_diff * Qp{3};
+        clear Qp Qsum Qdiff
+        
+        % Optional regression of prior marginal variances on lead-field
+        % norms within each cortical column. The fitted variance targets
+        % are floored and the variance multipliers bounded. A diagonal
+        % congruence transform rescales both variances and covariances,
+        % preserving positive semidefiniteness.
+        EBBlayer_res_floor = 0.05;
+        EBBlayer_res_minpts = 3; % minimum non-zero points in a cortical column
+        EBBlayer_res_gain_lim = [0.1 10];
+
+        if EBBlayer_res_pri && nlayers > 1
+
+            lf_all = zeros(nVc, nlayers);
+            for bk = 1:nVc
+                idx = bk + (0:nlayers-1)*nVc;
+                lf_all(bk,:) = sqrt(sum(full(UL(:, idx)).^2, 1));
+            end
+            X = lf_all.';                                      % nlayers x nVc
+
+            d  = full(diag(qp));                          % Ns x 1: total prior variance per source
+            Y  = reshape(d, nVc, nlayers).';              % nlayers x nVc
+            M_Y  = Y > 0;
+            [T_raw, did] = ebb_regress_cols_masked(Y, X, M_Y, EBBlayer_res_minpts);
+            T  = max(T_raw, EBBlayer_res_floor * (sum(Y.*M_Y,1) ./ max(sum(M_Y,1),1)));
+            g  = ones(size(Y));  sel = M_Y & did;  g(sel) = T(sel) ./ Y(sel);
+            g  = min(max(g, EBBlayer_res_gain_lim(1)), EBBlayer_res_gain_lim(2));
+            Dg = spdiags(sqrt(reshape(g.', [], 1)), 0, Ns, Ns);
+            qp = Dg * qp * Dg;
+        end
+        EBBlayer_diag_out.res_pri = EBBlayer_res_pri;
+
+        % =========================================================================
+        % Spatial averaging of local laminar covariance matrices
+        %
+        % For cortical column v, let B_v contain its nlayers-by-nlayers
+        % source covariance. Use the middle-layer patch kernel K to form
+        % B_v^smooth = sum_u K(v,u)*B_u. Every element uses the same kernel,
+        % so the local blocks remain positive semidefinite. Covariances
+        % between different cortical columns remain zero.
+        % =========================================================================
+        if EBBlayer_smooth_pri
+            qp = ebblayer_smooth_columns(qp, K_columns, nVc, nlayers);
+        end
+
+        if ~isempty(EBBlayer_diag_vertex)
+            diag_idx = EBBlayer_diag_vertex + (0:nlayers-1)*nVc;
+            EBBlayer_diag_out.Qcombined_local = full(qp(diag_idx,diag_idx));
+        end
+
+        % Prior marginal variances and sensor-source cross-covariance
+        % for the spatially averaged column blocks.
+        QP{end + 1} = diag(qp);
+        LQP{end + 1} = UL * qp;
+
+        %{
+        if ~isempty(EBBlayer_diag_vertex)
+            % Local physical source covariance after within-layer spatial
+            % spreading and optional patch-coefficient regression, before
+            % the fitted global source scale is applied.
+            diag_idx = EBBlayer_diag_vertex + (0:nlayers-1)*nVc;
+            H_local = QG(diag_idx,:);
+            EBBlayer_diag_out.Qcombined_local = full(H_local * qp * H_local');
+            clear H_local
+        end
+
+        % =========================================================================
+        % Within-layer spatial covariance: Qj = QG*qp*QG'.
+        % Compute only the quantities required by the final ReML and MAP
+        % estimate. QG is block diagonal across layers, and qp is block
+        % diagonal across cortical columns in layer-major coordinates.
+        % =========================================================================
+
+        % For a physical source in layer l, only patch coefficients in
+        % layer l contribute to its marginal variance. Within that layer
+        % qp has only diagonal entries. Thus diag(Qj) is obtained from the
+        % elementwise squared patch kernel times the patch variances.
+        d_patch = full(diag(qp));
+        d_source = zeros(Ns,1);
+        for layer = 1:nlayers
+            idx = (layer-1)*nVc + (1:nVc);
+            d_source(idx) = (QG(idx,idx).^2) * d_patch(idx);
+        end
+        QP{end + 1} = d_source;
+
+        % Sensor-source cross-covariance UL*Qj = (UL*QG)*qp*QG'.
+        % Compute a few sensor rows at a time to avoid retaining multiple
+        % full sensor-by-source intermediate matrices in each worker.
+        LQP{end + 1} = zeros(size(UL));
+        for first_mode = 1:16:size(UL,1)
+            rows = first_mode:min(first_mode+15,size(UL,1));
+            patch_cross = (UL(rows,:) * QG) * qp;
+            LQP{end}(rows,:) = (QG * patch_cross')';
+        end
+        clear patch_cross
+
+        % The final sensor covariance includes spatial and laminar
+        % coherency. The unsmoothed UL still maps physical source currents
+        % to the sensors, and M estimates those physical currents.
+        %}
+
+        % Predicted sensor covariance for the final ReML fit.
         LQPL{end + 1} = LQP{end} * UL';
 end
 
@@ -1906,11 +2216,11 @@ fprintf('Inverting subject 1\n')
 Np = length(LQPL);
 Ne = length(Qe);
 
+% Sensor covariance components for the final ReML fit: noise followed
+% by the projected source covariance component(s).
 Q = [{Q0} LQPL];
 
 if rank(AYYA)~=size(A,1)
-    rank(AYYA);
-    size(AYYA,1);
     warning('AYYA IS RANK DEFICIENT');
 end
 
@@ -1934,6 +2244,9 @@ for j = 1:Np
     LCp = LCp + hp(j) * LQP{j};
 end
 
+% MAP source operator and posterior marginal source variances.
+% LCp is the scaled sensor-source cross-covariance; Cy is the fitted
+% total sensor covariance. Cq is the diagonal of the posterior covariance.
 M = LCp'/Cy;
 
 Cq = Cp - sum(LCp.*M')';
@@ -1952,7 +2265,7 @@ end
 R2_out = 100*(SST - SSR)/SST;
 fprintf('Percent variance explained %.2f (%.2f)\n',full(R2_out),full(R2_out*VE_out));
 
-% Outputs for combining later
+% Return the window-specific estimates, bases, indices and fit metrics.
 J_out = J;
 M_out = M;
 Cq_out = Cq;
@@ -1974,4 +2287,84 @@ function save_mwin_matrix(fname, M_window)
 
 save(fname, 'M_window', '-v7.3');
 
+end
+
+function K = ebblayer_column_kernel(QG, nVc, nlayers)
+% Convert the existing middle-surface patches into convex averaging weights.
+% QG(:,v) is the patch centered at v, so transpose to use that patch in
+% row v. Patch coefficients may be signed; averaging covariance matrices
+% requires nonnegative weights, so use their magnitudes. Do not modify QG,
+% which is still used in its original form for EBB hypothesis scoring.
+
+mid_layer = ceil(nlayers/2);
+idx_mid = (mid_layer-1)*nVc + (1:nVc);
+G = QG(idx_mid,idx_mid);
+k_values = nonzeros(G);
+if ~isreal(G) || any(~isfinite(k_values))
+    error(['EBBlayer middle-layer patch kernel is complex or contains %d ' ...
+           'nonfinite entries. Check or regenerate the cached patch kernel.'], ...
+          nnz(~isfinite(k_values)));
+end
+n_negative = nnz(k_values < 0);
+clear k_values
+K = abs(G).';
+clear G
+
+row_sum = full(sum(K,2));
+if any(~isfinite(row_sum))
+    error('EBBlayer covariance-averaging kernel has nonfinite row sums.');
+end
+
+% An empty patch cannot average its neighbours. Use the original local
+% block at that column rather than setting its covariance to zero.
+empty_rows = row_sum == 0;
+if any(empty_rows)
+    K = K + spdiags(double(empty_rows),0,nVc,nVc);
+    row_sum(empty_rows) = 1;
+end
+K = spdiags(1./row_sum,0,nVc,nVc) * K;
+fprintf(['EBBlayer column covariance smoothing: %d negative patch weights ' ...
+         'converted to magnitudes; %d empty patches use self-weight.\n'], ...
+        n_negative, nnz(empty_rows));
+end
+
+function Qsmooth = ebblayer_smooth_columns(Q, K, nVc, nlayers)
+% Average corresponding entries of the local laminar covariance matrices.
+% The same nonnegative row-normalized kernel is used for the entire block.
+
+% In layer-major coordinates, each layer-pair block of Q is diagonal.
+% Its diagonal is the spatial map of that covariance entry. Smooth the
+% map and restore it to the same diagonal, using symmetry for the other
+% triangle. No covariance between neighboring columns is introduced.
+Ns = size(Q,1);
+Qsmooth = spalloc(Ns,Ns,nVc*nlayers*nlayers);
+for a = 1:nlayers
+    ia = (a-1)*nVc + (1:nVc);
+    for b = a:nlayers
+        ib = (b-1)*nVc + (1:nVc);
+        values = full(diag(Q(ia,ib)));
+        block = spdiags(K*values,0,nVc,nVc);
+        Qsmooth(ia,ib) = block;
+        if a ~= b
+            Qsmooth(ib,ia) = block;
+        end
+    end
+end
+end
+
+function [Yr, did] = ebb_regress_cols_masked(Y, X, M, minpts)
+% Per column, regress y on x over the masked entries only (intercept included):
+%   y_reg = y - b*(x - mean_mask(x)),  b from the masked entries.
+% did(k) is true if column k had >= minpts masked entries and non-zero x spread.
+M   = double(M);
+n   = sum(M, 1);
+xm  = sum(M .* X, 1) ./ max(n, 1);
+ym  = sum(M .* Y, 1) ./ max(n, 1);
+xc  = (X - xm) .* M;
+yc  = (Y - ym) .* M;
+sxx = sum(xc.^2, 1);
+b   = sum(xc .* yc, 1) ./ max(sxx, realmin);
+did = (n >= minpts) & (sxx > 0);
+Yr  = Y;
+Yr(:, did) = Y(:, did) - b(did) .* (X(:, did) - xm(did));   % only the masked entries are used afterwards
 end
