@@ -238,6 +238,11 @@ function [D] = spm_eeg_invert_classic(D,val)
 %
 % Sliding-window storage (when n_windows > 1):
 %
+%   inverse.It_win
+%       One cell per WOI, in the same order as inverse.woi and M_win_files.
+%       Each cell holds the exact one-based sample indices used in the fit.
+%       The first cell is also available as inverse.It.
+%
 %   inverse.M_win_files
 %       Relative paths to the external window-specific inverse matrices.
 %
@@ -520,7 +525,7 @@ VE = zeros(1,n_woi);
 % Clear window references and diagnostics from the existing inversion so
 % that the stored fields describe the windows and method fitted here.
 stale_fields = {'M_win', 'M_win_files', 'M_win_storage', ...
-                'M_win_variable', 'M_win_dir', ...
+                'M_win_variable', 'M_win_dir', 'It_win', ...
                 'EBBlayer_diag', 'EBBlayer_diag_win'};
 for stale_idx = 1:numel(stale_fields)
     if isfield(inverse, stale_fields{stale_idx})
@@ -550,9 +555,12 @@ if n_woi > 1
             mwin_dir);
 end
 
-% Store the full inverse outputs for the first window, and the fit metrics
-% and EBBlayer diagnostics for every window. The other inverse operators
-% are stored on disk to limit memory use.
+% Retain the fitted sample indices for every window. Reconstructing them
+% later from the millisecond bounds can select different boundary samples.
+It_win = cell(1,n_woi);
+
+% Keep the full inverse outputs for the first window only. Store the other
+% inverse operators on disk to limit memory use.
 J_first_temp   = cell(1,n_woi);
 M_first_temp   = cell(1,n_woi);
 Cq_first_temp  = cell(1,n_woi);
@@ -560,7 +568,6 @@ U_first_temp   = cell(1,n_woi);
 V_first_temp   = cell(1,n_woi);
 Vq_first_temp  = cell(1,n_woi);
 S_first_temp   = cell(1,n_woi);
-It_first_temp  = cell(1,n_woi);
 Ik_first_temp  = cell(1,n_woi);
 ID_first_temp  = cell(1,n_woi);
 pst_first_temp = cell(1,n_woi);
@@ -571,7 +578,7 @@ if n_woi == 1 || ~spm_get_defaults('use_parfor')
     for w_idx = 1:n_woi
         [F(w_idx), R2(w_idx), VE(w_idx), J_local, M_local, ...
          Cq_local, U_local, V_local, Vq_local, S_local, ...
-         It_local, Ik_local, ID_local, pst_local, dct_local, ...
+         It_win{w_idx}, Ik_local, ID_local, pst_local, dct_local, ...
          EBBlayer_diag_temp{w_idx}] = ...
             process_woi(D, val, w_idx, woi, A, UL, QG, Ns, Ip, Np, QE, ...
                         Qe0, type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, ...
@@ -592,7 +599,6 @@ if n_woi == 1 || ~spm_get_defaults('use_parfor')
             V_first_temp{w_idx}   = V_local;
             Vq_first_temp{w_idx}  = Vq_local;
             S_first_temp{w_idx}   = S_local;
-            It_first_temp{w_idx}  = It_local;
             Ik_first_temp{w_idx}  = Ik_local;
             ID_first_temp{w_idx}  = ID_local;
             pst_first_temp{w_idx} = pst_local;
@@ -600,7 +606,7 @@ if n_woi == 1 || ~spm_get_defaults('use_parfor')
         end
 
         clear J_local M_local Cq_local U_local V_local Vq_local ...
-              S_local It_local Ik_local ID_local pst_local dct_local;
+              S_local Ik_local ID_local pst_local dct_local;
     end
 else
     % Start a parallel pool when none is active; otherwise use the
@@ -615,7 +621,7 @@ else
     parfor w_idx = 1:n_woi
         [F(w_idx), R2(w_idx), VE(w_idx), J_local, M_local, ...
          Cq_local, U_local, V_local, Vq_local, S_local, ...
-         It_local, Ik_local, ID_local, pst_local, dct_local, ...
+         It_win{w_idx}, Ik_local, ID_local, pst_local, dct_local, ...
          EBBlayer_diag_temp{w_idx}] = ...
             process_woi(D, val, w_idx, woi, A, UL, QG, Ns, Ip, Np, QE, ...
                         Qe0, type, Nmax, Nt, Nr, Han, lpf, hpf, sdv, Ic, ...
@@ -640,7 +646,6 @@ else
             V_first_temp{w_idx}   = V_local;
             Vq_first_temp{w_idx}  = Vq_local;
             S_first_temp{w_idx}   = S_local;
-            It_first_temp{w_idx}  = It_local;
             Ik_first_temp{w_idx}  = Ik_local;
             ID_first_temp{w_idx}  = ID_local;
             pst_first_temp{w_idx} = pst_local;
@@ -653,7 +658,6 @@ else
             V_first_temp{w_idx}   = [];
             Vq_first_temp{w_idx}  = [];
             S_first_temp{w_idx}   = [];
-            It_first_temp{w_idx}  = [];
             Ik_first_temp{w_idx}  = [];
             ID_first_temp{w_idx}  = [];
             pst_first_temp{w_idx} = [];
@@ -675,7 +679,7 @@ inverse.qV     = Vq_first_temp{1};
 inverse.T      = S_first_temp{1};
 inverse.U      = {A};
 inverse.Is     = Is;
-inverse.It     = It_first_temp{1};
+inverse.It     = It_win{1};
 inverse.Ik     = Ik_first_temp{1};
 try
     inverse.Ic{1} = Ic;
@@ -694,6 +698,7 @@ inverse.VE = R2 .* VE;
 
 % Store external M references rather than the matrices themselves.
 if n_woi > 1
+    inverse.It_win = It_win;
     inverse.M_win_files = M_win_files;
     inverse.M_win_storage = 'external_per_window_v7.3';
     inverse.M_win_variable = 'M_window';
@@ -1608,20 +1613,20 @@ switch(type)
             fprintf(['EBBlayer family mixing: sigmoid IND; competitive SUM/DIFF; ' ...
                 'T95=%.3g, T99=%.3g, scale=%.6g\n'], T95, T99, sc);
 
-            %EBBlayer_diag_out.mix_gain_sum = gain_s;
-            %EBBlayer_diag_out.mix_gain_diff = gain_d;
-            %EBBlayer_diag_out.mix_has_sum = gain_s > 0;
-            %EBBlayer_diag_out.mix_has_diff = gain_d > 0;
+            EBBlayer_diag_out.mix_gain_sum = gain_s;
+            EBBlayer_diag_out.mix_gain_diff = gain_d;
+            EBBlayer_diag_out.mix_has_sum = gain_s > 0;
+            EBBlayer_diag_out.mix_has_diff = gain_d > 0;
             EBBlayer_diag_out.mix_T = [T95 T99];
             EBBlayer_diag_out.mix_rule = 'sigmoid_ind_pair_logit_softmax';
             EBBlayer_diag_out.mix_competition_scale = sc;
             % Conditional SUM/DIFF shares before multiplying by 1-c_ind.
-            %EBBlayer_diag_out.mix_pair_share = [share_s share_d];
+            EBBlayer_diag_out.mix_pair_share = [share_s share_d];
+            EBBlayer_diag_out.mix_coef = [c_ind c_s c_d];        
         end
 
         EBBlayer_diag_out.mix_enabled = EBBlayer_mix;
         % Record the actual multipliers for either mixing rule.
-        % EBBlayer_diag_out.mix_coef = [c_ind c_s c_d];
         fprintf('EBBlayer mean multipliers: IND %.3f, SUM %.3f, DIFF %.3f\n', ...
             mean(c_ind), mean(c_s), mean(c_d));
 
