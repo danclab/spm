@@ -108,6 +108,17 @@ function [D] = spm_eeg_invert_classic(D,val)
 %       Number of highest-scoring SUM layer-pair hypotheses retained
 %       independently at each cortical column. Default: 2.
 %
+%   EBBlayer_sum_pair_compete
+%       Experimental build. With family mixing on, the default is true.
+%       Keep the same SUM winners and total raw SUM source variance per
+%       column. Within each column multiply each retained score v by
+%       exp(4*(v-v_max)/(max(I,tiny)*sc)), then renormalize to sum(v).
+%       I is the best IND score and sc is the existing sigmoid scale.
+%       The factor four converts stored pair scores to IND score units.
+%       Applies to the SUM covariance only. False uses the original
+%       score-proportional weights. This optional field is read directly
+%       from D.inv{val}.inverse and is not required in the batch interface.
+%
 %   EBBlayer_diff_pair_topk
 %       Number of highest-scoring DIFF layer-pair hypotheses retained
 %       independently at each cortical column. Default: 2.
@@ -860,6 +871,16 @@ if strcmp(type, 'EBBlayer')
         EBBlayer_alpha_T99 = 0.2; 
     end 
 
+    EBBlayer_sum_pair_compete = true;
+    if isfield(D.inv{val}.inverse,'EBBlayer_sum_pair_compete')
+        opt = D.inv{val}.inverse.EBBlayer_sum_pair_compete;
+        if ~(isnumeric(opt) || islogical(opt)) || ~isreal(opt) || ...
+                ~isscalar(opt) || ~(opt == 0 || opt == 1)
+            error('EBBlayer_sum_pair_compete must be true or false.');
+        end
+        EBBlayer_sum_pair_compete = logical(opt);
+    end
+
     % Both DIFF paths evaluate differences directly in sensor space.
 
     if ~isnumeric(EBBlayer_diff_min_relative_norm) || ...
@@ -1567,9 +1588,14 @@ switch(type)
             % Preserve the reference sigmoid-based IND suppression.
             T95 = EBBlayer_alpha_T95; 
             T99 = EBBlayer_alpha_T99;
+            validateattributes(T95, {'numeric'}, {'real','finite','scalar'});
+            validateattributes(T99, {'numeric'}, {'real','finite','scalar','>',T95});
             mid = (T95 + T99) / 2;
             sc  = (T99 - T95) / 5.89;
 
+            if ~isfinite(sc) || sc <= 0 || ~isfinite(mid)
+                error('EBBlayer sigmoid midpoint and scale must be finite with positive scale.');
+            end
             alpha_s = 1 ./ (1 + exp(-(gain_s - mid) / sc));
             alpha_d = 1 ./ (1 + exp(-(gain_d - mid) / sc));
             c_ind = (1 - alpha_s) .* (1 - alpha_d);
@@ -1626,6 +1652,23 @@ switch(type)
         end
 
         EBBlayer_diag_out.mix_enabled = EBBlayer_mix;
+        % The raw pair scores above still determine the family gains.
+        % Change only the distribution of SUM variance among retained pairs.
+        % Trace of a rank-one pair block is 2*v at every ratio. Thus
+        % preserving sum(v) preserves local source trace before the family
+        % is normalized by its new projected sensor trace.
+        sum_prior_weight = pair_sum .* double(keep_sum);
+        EBBlayer_diag_out.sum_pair_compete = EBBlayer_mix && EBBlayer_sum_pair_compete;
+        EBBlayer_diag_out.sum_pair_rule = 'raw_score';
+        if EBBlayer_diag_out.sum_pair_compete
+            sum_prior_weight = ebblayer_sum_weights(sum_prior_weight, ind_best, sc, tiny);
+            EBBlayer_diag_out.sum_pair_rule = 'score_times_exp_gain_v1';
+            % Distinguish the test fit from a cached reference inverse.
+            EBBlayer_diag_out.mix_rule = 'sigmoid_ind_pair_logit_softmax_sum_tilt_v1';
+            fprintf('EBBlayer within-SUM competition active, scale=%.6g\n', sc);
+        end
+        EBBlayer_diag_out.n_sum_competing_columns = nnz(sum(keep_sum,2)>1);
+
         % Record the actual multipliers for either mixing rule.
         fprintf('EBBlayer mean multipliers: IND %.3f, SUM %.3f, DIFF %.3f\n', ...
             mean(c_ind), mean(c_s), mean(c_d));
@@ -1671,7 +1714,11 @@ switch(type)
                     1 + sum(pair_diff_diag > pair_diff_diag(pp));
             end
 
+            % Preserve the legacy raw selected scores for reproducibility.
+            % The new vector contains the coefficients used in Qsum.
             EBBlayer_diag_out.pair_sum_used_vertex = pair_sum_used_diag;
+            EBBlayer_diag_out.pair_sum_cov_weight_vertex = ...
+                sum_prior_weight(EBBlayer_diag_vertex,:)';
             EBBlayer_diag_out.pair_sum_raw_vertex = pair_sum_raw_diag;
             EBBlayer_diag_out.pair_sum_mixing_vertex = pair_sum_mixing_diag;
             EBBlayer_diag_out.pair_sum_endpoint_vertex = pair_sum_endpoint_diag;
@@ -1809,11 +1856,9 @@ switch(type)
             % ---------------------------------------------------------------------
             % SUM weights
             %
-            % Use the continuous interior SUM score, then apply the
-            % vertex-specific TOP-K inclusion mask.
+            % Already masked by TOP-K, with optional within-SUM competition.
             % ---------------------------------------------------------------------
-            vs = pair_sum(:, p);
-            vs = vs .* double(keep_sum(:, p));
+            vs = sum_prior_weight(:, p);
 
             % ---------------------------------------------------------------------
             % DIFFERENCE weights
@@ -1897,6 +1942,7 @@ switch(type)
 
         end
 
+        clear sum_prior_weight
         % Insert the accumulated diagonal variances into the layer blocks.
         % Each variance is the sum of the retained pair contributions.
         for l = 1:nlayers
@@ -2292,6 +2338,27 @@ function save_mwin_matrix(fname, M_window)
 
 save(fname, 'M_window', '-v7.3');
 
+end
+
+function W = ebblayer_sum_weights(W, best_ind, sc, tiny)
+% W contains finite positive retained SUM scores and zeros elsewhere.
+% Singleton/empty rows pass through exactly. Center before exponentiating:
+% the best retained score always receives factor 1. No positive exponents.
+active = find(sum(W > 0, 2) > 1);
+if isempty(active)
+    return;
+end
+V = W(active,:);
+top = max(V, [], 2);
+total = sum(V, 2);
+denom = max(best_ind(active), tiny);
+delta = (bsxfun(@rdivide, bsxfun(@minus,V,top), denom) .* 4) ./ sc;
+if any(~isfinite(total)) || any(~isfinite(denom)) || any(isnan(delta(:)))
+    error('Invalid SUM pair scores or scale in EBBlayer.');
+end
+% Scaling by top cancels on normalization and keeps the row sum >= 1.
+relative = bsxfun(@rdivide, V, top) .* exp(delta);
+W(active,:) = bsxfun(@times, relative, total ./ sum(relative,2));
 end
 
 function K = ebblayer_column_kernel(QG, nVc, nlayers)
